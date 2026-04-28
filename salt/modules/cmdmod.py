@@ -399,6 +399,7 @@ def _run(
     # The powershell binary is "powershell"
     # The powershell core binary is "pwsh"
     # you can also pass a path here as long as the binary name is one of the two
+    win_cmdline_from_prepend = False
     if salt.utils.platform.is_windows():
         if runas:
             if not HAS_WIN_RUNAS:
@@ -419,13 +420,29 @@ def _run(
             ):
                 cmd = _prep_powershell_cmd(win_shell, cmd, encoded_cmd)
             elif any(win_shell_lower.endswith(word) for word in ["cmd.exe"]):
-                # win_runas uses CreateProcess*; the user string must be one quoted
-                # /c argument (see prepend_cmd). Subprocess/TimedProc does not need
-                # that wrap; apply it only when runas is set.
+                # win_runas: use CreateProcess-style one ``/c`` argument (see
+                # ``prepend_cmd``) only when the line can be misparsed at the
+                # process boundary: argv lists (e.g. :func:`script`) and plain
+                # ``cmd.exe /c path`` lines are fine with list2cmdline + unquoted
+                # /c; compound ``&``/``|`` *strings* need the extra wrap. Literal
+                # paths with spaces but no metacharacters must stay unwrapped.
+                win_cmd_is_argv = isinstance(cmd, (list, tuple))
+                win_cmd_needs_cswitch = (
+                    bool(runas)
+                    and (not win_cmd_is_argv)
+                    and (
+                        python_shell
+                        or (isinstance(cmd, str) and (("&" in cmd) or ("|" in cmd)))
+                    )
+                )
                 if python_shell or runas:
                     cmd = salt.platform.win.prepend_cmd(
-                        win_shell, cmd, quote_c_payload=bool(runas)
+                        win_shell,
+                        cmd,
+                        quote_c_payload=win_cmd_needs_cswitch,
+                        msvc_quote_bare_path_string=bool(runas) and (not python_shell),
                     )
+                    win_cmdline_from_prepend = True
             else:
                 raise CommandExecutionError(f"unsupported shell type: {win_shell}")
         else:
@@ -732,7 +749,10 @@ def _run(
         )
 
     if python_shell is not True and shell is not None and not isinstance(cmd, list):
-        cmd = salt.utils.args.shlex_split(cmd)
+        if not (
+            salt.utils.platform.is_windows() and runas and win_cmdline_from_prepend
+        ):
+            cmd = salt.utils.args.shlex_split(cmd)
 
     if success_retcodes is None:
         success_retcodes = [0]
