@@ -8,6 +8,7 @@ import collections
 import contextlib
 import copy
 import errno
+import inspect
 import logging
 import multiprocessing
 import os
@@ -946,7 +947,7 @@ class SMinion(MinionBase):
         if self.opts.get("file_client", "remote") == "remote" or self.opts.get(
             "use_master_when_local", False
         ):
-            io_loop = tornado.ioloop.IOLoop.current()
+            io_loop = salt.utils.asynchronous.get_ioloop()
 
             async def eval_master():
                 """
@@ -1058,13 +1059,13 @@ class MinionManager(MinionBase):
         self.max_auth_wait = self.opts["acceptance_wait_time_max"]
         self.minions = []
         self.jid_queue = []
-        try:
-            self.io_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self.io_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self.io_loop)
+        self.io_loop = salt.utils.asynchronous.aioloop(
+            salt.utils.asynchronous.get_event_loop()
+        )
         self.process_manager = ProcessManager(name="MultiMinionProcessManager")
-        self.io_loop.create_task(self.process_manager.run(asynchronous=True))
+        salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+            self.process_manager.run(asynchronous=True)
+        )
         self.event_publisher = None
         self.event = None
 
@@ -1091,7 +1092,14 @@ class MinionManager(MinionBase):
 
     async def handle_event(self, package):
         try:
-            await asyncio.gather(*[_.handle_event(package) for _ in self.minions])
+            await asyncio.gather(
+                *[
+                    task
+                    for minion in self.minions
+                    if (task := minion.handle_event(package))
+                    and inspect.isawaitable(task)
+                ]
+            )
         except Exception as exc:  # pylint: disable=broad-except
             log.error("Error dispatching event. %s", exc)
 
@@ -1157,7 +1165,9 @@ class MinionManager(MinionBase):
                 loaded_base_name="salt.loader.{}".format(s_opts["master"]),
                 jid_queue=self.jid_queue,
             )
-            self.io_loop.create_task(self._connect_minion(minion))
+            salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+                self._connect_minion(minion)
+            )
         self.io_loop.call_later(timeout, self._check_minions)
 
     async def _connect_minion(self, minion):
@@ -1226,7 +1236,7 @@ class MinionManager(MinionBase):
 
         # serve forever!
         try:
-            self.io_loop.run_forever()
+            salt.utils.asynchronous.aioloop(self.io_loop).run_forever()
         except (KeyboardInterrupt, SystemExit):
             pass
         finally:
@@ -1246,20 +1256,29 @@ class MinionManager(MinionBase):
         Called from cli.daemons.Minion._handle_signals().
         Adds stop_async as callback to the io_loop to prevent blocking.
         """
-        self.io_loop.create_task(self.stop_async(signum, parent_sig_handler))
+        loop = salt.utils.asynchronous.aioloop(self.io_loop)
+        if loop.is_closed():
+            return
+        loop.create_task(self.stop_async(signum, parent_sig_handler))
 
     async def stop_async(self, signum, parent_sig_handler):
         """
         Stop minions managed by the MinionManager allowing the io_loop to run
         and any remaining events to be processed before stopping the minions.
         """
+        loop = salt.utils.asynchronous.aioloop(self.io_loop)
+        if loop.is_closed():
+            return
 
         # Sleep to allow any remaining events to be processed.
         # This gives the minion time to send final "return" messages to the Master.
         # Ideally, we would dynamically wait for all pending messages to be flushed
         # from the I/O loop instead of using a static sleep amount, but for now
         # this 5-second window handles most cases.
-        await asyncio.sleep(5)
+        try:
+            await asyncio.sleep(5)
+        except RuntimeError:
+            return
 
         # Continue to stop the minions
         for minion in self.minions:
@@ -1268,6 +1287,9 @@ class MinionManager(MinionBase):
             # kill any remaining processes
             minion.process_manager.kill_children()
             minion.destroy()
+        # Give the event publisher a moment to send any final events (like the
+        # "test_event" in unit tests) before closing it.
+        await asyncio.sleep(1)
         if self.event_publisher is not None:
             self.event_publisher.close()
             self.event_publisher = None
@@ -1343,18 +1365,11 @@ class Minion(MinionBase):
         self._system_resource_limit_hit_timestamp = 0
 
         if io_loop is None:
-            try:
-                self.io_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                self.io_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(self.io_loop)
+            self.io_loop = salt.utils.asynchronous.aioloop(
+                salt.utils.asynchronous.get_event_loop()
+            )
         else:
-            # Accept either asyncio loop or Tornado IOLoop (extract asyncio loop)
-            if isinstance(io_loop, asyncio.AbstractEventLoop):
-                self.io_loop = io_loop
-            else:
-                # Assume it's a Tornado IOLoop, extract the asyncio loop
-                self.io_loop = salt.utils.asynchronous.aioloop(io_loop)
+            self.io_loop = salt.utils.asynchronous.aioloop(io_loop)
 
         # Warn if ZMQ < 3.2
         if zmq:
@@ -1400,11 +1415,13 @@ class Minion(MinionBase):
             time.sleep(sleep_time)
 
         self.process_manager = ProcessManager(name="MinionProcessManager")
-        self.io_loop.create_task(self.process_manager.run(asynchronous=True))
+        salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+            self.process_manager.run(asynchronous=True)
+        )
         # We don't have the proxy setup yet, so we can't start engines
         # Engines need to be able to access __proxy__
         if not salt.utils.platform.is_proxy():
-            self.io_loop.call_soon(
+            salt.utils.asynchronous.aioloop(self.io_loop).call_soon(
                 salt.engines.start_engines, self.opts, self.process_manager
             )
 
@@ -1477,7 +1494,7 @@ class Minion(MinionBase):
         if timeout:
             self.io_loop.call_later(timeout, self.io_loop.stop)
         try:
-            self.io_loop.run_forever()
+            salt.utils.asynchronous.aioloop(self.io_loop).run_forever()
         except KeyboardInterrupt:
             self.destroy()
         # I made the following 3 line oddity to preserve traceback.
@@ -1666,6 +1683,7 @@ class Minion(MinionBase):
         # a memory limit on module imports
         # this feature ONLY works on *nix like OSs (resource module doesn't work on windows)
         modules_max_memory = False
+        old_mem_limit = None
         if opts.get("modules_max_memory", -1) > 0 and HAS_PSUTIL and HAS_RESOURCE:
             log.debug(
                 "modules_max_memory set, enforcing a maximum of %s",
@@ -2241,7 +2259,9 @@ class Minion(MinionBase):
             return
 
         self._process_queue_processing_active = True
-        self.io_loop.create_task(self._process_process_queue_async())
+        salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+            self._process_process_queue_async()
+        )
 
     async def _process_process_queue_async(self):
         """
@@ -2389,7 +2409,9 @@ class Minion(MinionBase):
 
                         log.info("Re-submitting queued job %s", data.get("jid"))
 
-                        self.io_loop.create_task(self._handle_decoded_payload(data))
+                        salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+                            self._handle_decoded_payload(data)
+                        )
 
                         # Remove from queue
                         try:
@@ -3131,7 +3153,9 @@ class Minion(MinionBase):
                 else:
                     data["fun"] = "state.highstate"
                     data["arg"] = []
-                self.io_loop.create_task(self._handle_decoded_payload(data))
+                salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+                    self._handle_decoded_payload(data)
+                )
 
     def _refresh_grains_watcher(self, refresh_interval_in_minutes):
         """
@@ -3847,7 +3871,9 @@ class Minion(MinionBase):
             return
 
         self._state_queue_processing_active = True
-        self.io_loop.create_task(self._process_state_queue_async())
+        salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+            self._process_state_queue_async()
+        )
 
     async def _process_state_queue_async(self):
         """
@@ -3999,7 +4025,9 @@ class Minion(MinionBase):
                     data["__ignore_process_count_max"] = True
 
                     if hasattr(self, "io_loop"):
-                        self.io_loop.create_task(self._handle_decoded_payload(data))
+                        salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+                            self._handle_decoded_payload(data)
+                        )
                     else:
                         await self._handle_decoded_payload(data)
 
@@ -4069,7 +4097,9 @@ class Minion(MinionBase):
                 self.setup_scheduler(before_connect=True)
             self.sync_connect_master()
         if self.connected:
-            self.io_loop.create_task(self._fire_master_minion_start())
+            salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+                self._fire_master_minion_start()
+            )
             log.info("Minion is ready to receive requests!")
 
         # Make sure to gracefully handle SIGUSR1
@@ -4114,7 +4144,7 @@ class Minion(MinionBase):
                                     "minion is running under an init system."
                                 )
 
-                    self.io_loop.create_task(
+                    salt.utils.asynchronous.aioloop(self.io_loop).create_task(
                         self._fire_master_main(
                             "ping",
                             "minion_ping",
@@ -4137,7 +4167,7 @@ class Minion(MinionBase):
 
         if start:
             try:
-                self.io_loop.run_forever()
+                salt.utils.asynchronous.aioloop(self.io_loop).run_forever()
                 if self.restart:
                     self.destroy()
             except (
@@ -4431,18 +4461,11 @@ class SyndicManager(MinionBase):
         self.jid_forward_cache = set()
 
         if io_loop is None:
-            try:
-                self.io_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                self.io_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(self.io_loop)
+            self.io_loop = salt.utils.asynchronous.aioloop(
+                salt.utils.asynchronous.get_event_loop()
+            )
         else:
-            # Accept either asyncio loop or Tornado IOLoop (extract asyncio loop)
-            if isinstance(io_loop, asyncio.AbstractEventLoop):
-                self.io_loop = io_loop
-            else:
-                # Assume it's a Tornado IOLoop, extract the asyncio loop
-                self.io_loop = salt.utils.asynchronous.aioloop(io_loop)
+            self.io_loop = salt.utils.asynchronous.aioloop(io_loop)
 
         # List of events
         self.raw_events = []
@@ -4479,7 +4502,9 @@ class SyndicManager(MinionBase):
                 except Exception as exc:  # pylint: disable=broad-except
                     future.set_exception(exc)
 
-            self.io_loop.create_task(connect(future, s_opts))
+            salt.utils.asynchronous.aioloop(self.io_loop).create_task(
+                connect(future, s_opts)
+            )
 
     async def _connect_syndic(self, opts):
         """
@@ -4677,7 +4702,7 @@ class SyndicManager(MinionBase):
         enable_sigusr1_handler()
 
         try:
-            self.io_loop.run_forever()
+            salt.utils.asynchronous.aioloop(self.io_loop).run_forever()
         except (KeyboardInterrupt, SystemExit):
             pass
         finally:

@@ -14,6 +14,40 @@ import tornado.ioloop
 log = logging.getLogger(__name__)
 
 
+def get_ioloop():
+    """
+    Ensure we have a running ioloop
+    """
+    try:
+        return tornado.ioloop.IOLoop.current()
+    except RuntimeError:
+        loop = tornado.ioloop.IOLoop()
+        loop.make_current()
+        return loop
+
+
+def add_callback(loop, func, *args, **kwargs):
+    """
+    Add a callback to the loop
+    """
+    if isinstance(loop, tornado.ioloop.IOLoop):
+        loop.add_callback(func, *args, **kwargs)
+    else:
+        loop.call_soon_threadsafe(func, *args, **kwargs)
+
+
+def safe_exception(future):
+    """
+    Get the exception from a future without raising
+    """
+    if future.done():
+        try:
+            return future.exception()
+        except (asyncio.CancelledError, tornado.concurrent.ReturnValueIgnoredError):
+            return None
+    return None
+
+
 def aioloop(io_loop, warn=False):
     """
     Ensure the ioloop is an asyncio loop not a tornado ioloop.
@@ -28,6 +62,21 @@ def aioloop(io_loop, warn=False):
         return io_loop.asyncio_loop
     else:
         raise RuntimeError("Loop must be AbstractEventLoop (prefered) or IOLoop")
+
+
+def get_event_loop():
+    """
+    Ensure that we always have a running event loop
+    """
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            return asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            return loop
 
 
 @contextlib.contextmanager
@@ -55,16 +104,6 @@ def current_ioloop(io_loop):
 class SyncWrapper:
     """
     A wrapper to make Async classes synchronous
-
-    This is uses as a simple wrapper, for example:
-
-    asynchronous = AsyncClass()
-    # this method would regularly return a future
-    future = asynchronous.async_method()
-
-    sync = SyncWrapper(async_factory_method, (arg1, arg2), {'kwarg1': 'val'})
-    # the sync wrapper will automatically wait on the future
-    ret = sync.async_method()
     """
 
     def __init__(
@@ -101,15 +140,6 @@ class SyncWrapper:
             set(close_methods + getattr(self.obj, "close_methods", []))
         )
 
-    def _populate_async_methods(self):
-        """
-        We need the '_coroutines' attribute on classes until we can depricate
-        tornado<4.5. After that 'is_coroutine_fuction' will always be
-        available.
-        """
-        if hasattr(self.obj, "_coroutines"):
-            self._async_methods += self.obj._coroutines
-
     def __repr__(self):
         return f"<SyncWrapper(cls={self.cls})"
 
@@ -145,21 +175,29 @@ class SyncWrapper:
     def _wrap(self, key):
         def wrap(*args, **kwargs):
             try:
-                asyncio.get_running_loop()
+                # This was the original logic that worked
+                asyncio_loop = asyncio.get_running_loop()
             except RuntimeError:
-                # asyncio.get_running_loop() raises RuntimeError
-                # if there is no running loop, so we can run the method
-                # directly with no detaching it to the distinct thread.
-                # It will make SyncWrapper way faster for the cases
-                # when there are no nested SyncWrapper objects used.
                 return self.io_loop.run_sync(
                     lambda: getattr(self.obj, key)(*args, **kwargs)
                 )
+
+            # If a loop is running, we MUST use a thread to avoid the RuntimeError
             results = []
-            thread = threading.Thread(
-                target=self._target,
-                args=(key, args, kwargs, results, self.asyncio_loop),
-            )
+
+            def _target():
+                asyncio.set_event_loop(self.asyncio_loop)
+                try:
+                    ret = self.io_loop.run_sync(
+                        lambda: getattr(self.obj, key)(*args, **kwargs)
+                    )
+                    results.append(True)
+                    results.append(ret)
+                except Exception:  # pylint: disable=broad-except
+                    results.append(False)
+                    results.append(sys.exc_info())
+
+            thread = threading.Thread(target=_target)
             thread.start()
             thread.join()
             if results[0]:
@@ -169,17 +207,6 @@ class SyncWrapper:
                 raise exc_info[1].with_traceback(exc_info[2])
 
         return wrap
-
-    def _target(self, key, args, kwargs, results, asyncio_loop):
-        asyncio.set_event_loop(asyncio_loop)
-        io_loop = tornado.ioloop.IOLoop.current()
-        try:
-            result = io_loop.run_sync(lambda: getattr(self.obj, key)(*args, **kwargs))
-            results.append(True)
-            results.append(result)
-        except Exception:  # pylint: disable=broad-except
-            results.append(False)
-            results.append(sys.exc_info())
 
     def __enter__(self):
         if hasattr(self.obj, "__aenter__"):

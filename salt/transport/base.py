@@ -120,9 +120,9 @@ def publish_server(opts, **kwargs):
         raise Exception(f"Transport type not found: {ttype}")
 
     if not transcls.support_ssl():
-        if "ssl" in kwargs:
+        if kwargs.get("ssl") is not None:
             log.warning("SSL is not supported for transport: %s", ttype)
-            kwargs.pop("ssl")
+        kwargs.pop("ssl", None)
     return transcls(opts, **kwargs)
 
 
@@ -189,9 +189,9 @@ def _minion_hash(hash_type, minion_id):
 
 
 def ipc_publish_client(node, opts, io_loop):
-    # Default to TCP for now
-    kwargs = {"transport": "tcp", "ssl": None}
+    kwargs = {"ssl": None}
     if opts["ipc_mode"] == "tcp":
+        kwargs.update({"transport": "tcp"})
         if node == "master":
             kwargs.update(
                 host="127.0.0.1",
@@ -210,7 +210,7 @@ def ipc_publish_client(node, opts, io_loop):
         else:
             id_hash = _minion_hash(
                 hash_type=opts["hash_type"],
-                minion_id=opts.get("hash_id", opts["id"]),
+                minion_id=opts.get("hash_id", opts.get("id", node)),
             )
             kwargs.update(
                 path=os.path.join(opts["sock_dir"], f"minion_event_{id_hash}_pub.ipc")
@@ -227,9 +227,9 @@ def ipc_publish_server(node, opts):
     permissions are also group read/write. This is done to facilitate non root
     users running the salt cli to execute jobs on a master.
     """
-    # Default to TCP for now
-    kwargs = {"transport": "tcp", "ssl": None}
+    kwargs = {"ssl": None}
     if opts["ipc_mode"] == "tcp":
+        kwargs.update({"transport": "tcp"})
         if node == "master":
             kwargs.update(
                 pub_host="127.0.0.1",
@@ -254,7 +254,7 @@ def ipc_publish_server(node, opts):
         else:
             id_hash = _minion_hash(
                 hash_type=opts["hash_type"],
-                minion_id=opts.get("hash_id", opts["id"]),
+                minion_id=opts.get("hash_id", opts.get("id", node)),
             )
             pub_path = os.path.join(opts["sock_dir"], f"minion_event_{id_hash}_pub.ipc")
             kwargs.update(
@@ -263,6 +263,7 @@ def ipc_publish_server(node, opts):
                     opts["sock_dir"], f"minion_event_{id_hash}_pull.ipc"
                 ),
             )
+
     return publish_server(opts, **kwargs)
 
 
@@ -405,6 +406,7 @@ class DaemonizedPublishServer(PublishServer):
         pull_path_perms=0o600,
         pub_path_perms=0o600,
         started=None,
+        secrets=None,
     ):
         raise NotImplementedError
 
