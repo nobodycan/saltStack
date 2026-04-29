@@ -8,6 +8,7 @@ import collections
 import contextlib
 import copy
 import errno
+import gc
 import logging
 import multiprocessing
 import os
@@ -1923,9 +1924,31 @@ class Minion(MinionBase):
                 proxy = self.proxy
             else:
                 proxy = None
-            self.opts["grains"] = salt.loader.grains(
+            # ---- Memory leak fix ----
+            # Build the new grains tree, then atomically swap *contents*
+            # of the existing dict instead of replacing the dict object.
+            # The old code (`self.opts["grains"] = salt.loader.grains(...)`)
+            # left the previous grains tree alive in every loader/module
+            # that captured it by reference, doubling the peak footprint
+            # on each refresh. Swapping in-place lets Python free the
+            # old values immediately.
+            new_grains = salt.loader.grains(
                 self.opts, force_refresh=True, proxy=proxy
             )
+            try:
+                if isinstance(self.opts.get("grains"), dict) and isinstance(
+                    new_grains, dict
+                ):
+                    self.opts["grains"].clear()
+                    self.opts["grains"].update(new_grains)
+                else:
+                    self.opts["grains"] = new_grains
+            finally:
+                del new_grains
+                try:
+                    gc.collect()
+                except Exception:  # pylint: disable=broad-except
+                    pass
 
         # Check if we should bypass the process_count_max check
         # This is used for jobs that have been queued and are now being released
@@ -2179,6 +2202,13 @@ class Minion(MinionBase):
                     name=name,
                     args=(instance, self.opts, data, self.connected, creds_map),
                 )
+                # Record start timestamp so SubprocessList.cleanup can
+                # detect & evict children that have hung indefinitely
+                # (root cause of multi-process memory blowups).
+                try:
+                    process._salt_started_at = time.time()
+                except Exception:  # pylint: disable=broad-except
+                    pass
         else:
             process = threading.Thread(
                 target=self._target,
@@ -2532,6 +2562,30 @@ class Minion(MinionBase):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
+        # Optional hard wall-clock timeout for child processes to avoid
+        # "stuck" processes accumulating memory indefinitely. Only effective
+        # when running as a real subprocess and on platforms with SIGALRM.
+        hard_timeout = opts.get("minion_job_hard_timeout", 0)
+        if (
+            opts.get("multiprocessing", True)
+            and hard_timeout
+            and hasattr(signal, "SIGALRM")
+        ):
+            def _job_hard_timeout_handler(signum, frame):  # pylint: disable=unused-argument
+                log.error(
+                    "Job %s exceeded minion_job_hard_timeout=%ss, "
+                    "exiting child process to release memory.",
+                    data.get("jid"),
+                    hard_timeout,
+                )
+                os._exit(99)
+
+            try:
+                signal.signal(signal.SIGALRM, _job_hard_timeout_handler)
+                signal.alarm(int(hard_timeout))
+            except (ValueError, OSError):
+                pass
+
         minion_instance.gen_modules()
         fn_ = os.path.join(minion_instance.proc_dir, str(data["jid"]))
 
@@ -2769,6 +2823,64 @@ class Minion(MinionBase):
                 os.remove(fn_)
             except OSError:
                 pass
+            # Cancel SIGALRM if still pending
+            if (
+                opts.get("multiprocessing", True)
+                and hard_timeout
+                and hasattr(signal, "SIGALRM")
+            ):
+                try:
+                    signal.alarm(0)
+                except (ValueError, OSError):
+                    pass
+            # ---- Memory leak fix ----
+            # Drain & close the per-job asyncio loop so selectors/transports
+            # do not keep file descriptors and buffers alive in the child.
+            try:
+                pending = [t for t in asyncio.all_tasks(loop=loop) if not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:  # pylint: disable=broad-except
+                log.debug(
+                    "Failed to drain asyncio loop for jid %s before close",
+                    data.get("jid"),
+                    exc_info=True,
+                )
+            try:
+                loop.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
+            try:
+                asyncio.set_event_loop(None)
+            except Exception:  # pylint: disable=broad-except
+                pass
+            # Drop heavy references so C-extension allocators can release
+            # memory before the child exits.
+            try:
+                if minion_instance is not None:
+                    for _attr in (
+                        "functions",
+                        "returners",
+                        "executors",
+                        "function_errors",
+                        "matchers",
+                    ):
+                        if hasattr(minion_instance, _attr):
+                            try:
+                                setattr(minion_instance, _attr, None)
+                            except Exception:  # pylint: disable=broad-except
+                                pass
+            except Exception:  # pylint: disable=broad-except
+                pass
+            try:
+                gc.collect()
+            except Exception:  # pylint: disable=broad-except
+                pass
 
     @classmethod
     def _thread_multi_return(cls, minion_instance, opts, data):
@@ -2779,123 +2891,228 @@ class Minion(MinionBase):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-        minion_instance.gen_modules()
-        fn_ = os.path.join(minion_instance.proc_dir, str(data["jid"]))
-
-        if opts.get("multiprocessing", True):
-            salt.utils.process.appendproctitle(f"{cls.__name__}._thread_multi_return")
-
-        sdata = {"pid": os.getpid()}
-        sdata.update(data)
-        log.info("Starting a new job with PID %s", sdata["pid"])
-        try:
-            with salt.utils.files.fopen(fn_, "w+b") as fp_:
-                fp_.write(salt.payload.dumps(sdata))
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EMFILE, errno.ENFILE, errno.ENOMEM):
+        # Optional hard wall-clock timeout for child processes to avoid
+        # "stuck" multi-return processes accumulating memory indefinitely.
+        # Only effective when running as a real subprocess (multiprocessing=True)
+        # and on platforms that support SIGALRM (Linux/Unix).
+        hard_timeout = opts.get("minion_job_hard_timeout", 0)
+        if (
+            opts.get("multiprocessing", True)
+            and hard_timeout
+            and hasattr(signal, "SIGALRM")
+        ):
+            def _job_hard_timeout_handler(signum, frame):  # pylint: disable=unused-argument
                 log.error(
-                    "System resource limit reached while writing proc file for job %s: %s. Aborting.",
-                    data["jid"],
-                    exc,
+                    "Multi-return job %s exceeded minion_job_hard_timeout=%ss, "
+                    "exiting child process to release memory.",
+                    data.get("jid"),
+                    hard_timeout,
                 )
-                minion_instance._system_resource_limit_hit_timestamp = time.time()
-                # If we can't write the proc file, we shouldn't run the job because
-                # we can't track it. This will prevent "ghost" jobs.
-                # Since we are already in the child process/thread, we just return.
-                # The parent will see the process die.
-                # However, for queue processing to work, we need to handle this earlier.
-                # But here, we just fail gracefully instead of crashing hard.
-                return
-            raise
+                # _exit avoids running atexit handlers which may touch C
+                # extensions that have been left in an inconsistent state.
+                os._exit(99)
 
-        multifunc_ordered = opts.get("multifunc_ordered", False)
-        num_funcs = len(data["fun"])
-        if multifunc_ordered:
-            ret = {
-                "return": [None] * num_funcs,
-                "retcode": [None] * num_funcs,
-                "success": [False] * num_funcs,
-            }
-        else:
-            ret = {"return": {}, "retcode": {}, "success": {}}
-        executors = (
-            data.get("module_executors")
-            or getattr(minion_instance, "module_executors", [])
-            or opts.get("module_executors", ["direct_call"])
-        )
+            try:
+                signal.signal(signal.SIGALRM, _job_hard_timeout_handler)
+                signal.alarm(int(hard_timeout))
+            except (ValueError, OSError):
+                # Not in main thread of child or unsupported - skip silently
+                pass
 
         try:
-            for ind in range(0, num_funcs):
-                function_name = data["fun"][ind]
-                function_args = data["arg"][ind]
-                if not multifunc_ordered:
-                    ret["success"][function_name] = False
-                try:
-                    return_data = minion_instance._execute_job_function(
-                        function_name, function_args, executors, opts, data
-                    )
+            minion_instance.gen_modules()
+            fn_ = os.path.join(minion_instance.proc_dir, str(data["jid"]))
 
-                    key = ind if multifunc_ordered else data["fun"][ind]
-                    ret["return"][key] = return_data
-                    retcode = minion_instance.functions.pack["__context__"].get(
-                        "retcode", 0
-                    )
-                    if retcode == 0:
-                        # No nonzero retcode in __context__ dunder. Check if return
-                        # is a dictionary with a "result" or "success" key.
-                        try:
-                            if isinstance(ret["return"][key], dict):
-                                func_result = all(
-                                    ret["return"][key].get(x, True)
-                                    for x in ("result", "success")
-                                )
-                            else:
-                                func_result = True
-                        except Exception:  # pylint: disable=broad-except
-                            # return data is not a dict
-                            func_result = True
-                        if not func_result:
-                            retcode = 1
-
-                    ret["retcode"][key] = retcode
-                    ret["success"][key] = retcode == 0
-                except Exception as exc:  # pylint: disable=broad-except
-                    trb = traceback.format_exc()
-                    log.warning("The minion function caused an exception: %s", exc)
-                    if multifunc_ordered:
-                        ret["return"][ind] = trb
-                    else:
-                        ret["return"][data["fun"][ind]] = trb
-                ret["jid"] = data["jid"]
-                ret["fun"] = data["fun"]
-                ret["fun_args"] = data["arg"]
-                if "user" in data:
-                    ret["user"] = data["user"]
-            if "metadata" in data:
-                ret["metadata"] = data["metadata"]
-            if minion_instance.connected:
-                log.info("Attempting to return data for job %s", data["jid"])
-                minion_instance._return_pub(ret)
-            else:
-                log.warning(
-                    "Minion not connected, cannot return data for job %s", data["jid"]
+            if opts.get("multiprocessing", True):
+                salt.utils.process.appendproctitle(
+                    f"{cls.__name__}._thread_multi_return"
                 )
-        finally:
+
+            sdata = {"pid": os.getpid()}
+            sdata.update(data)
+            log.info("Starting a new job with PID %s", sdata["pid"])
             try:
-                os.remove(fn_)
-            except OSError:
-                pass
-        if data["ret"]:
-            if "ret_config" in data:
-                ret["ret_config"] = data["ret_config"]
-            if "ret_kwargs" in data:
-                ret["ret_kwargs"] = data["ret_kwargs"]
-            for returner in set(data["ret"].split(",")):
-                ret["id"] = opts["id"]
+                with salt.utils.files.fopen(fn_, "w+b") as fp_:
+                    fp_.write(salt.payload.dumps(sdata))
+            except OSError as exc:
+                if exc.errno in (
+                    errno.EAGAIN,
+                    errno.EMFILE,
+                    errno.ENFILE,
+                    errno.ENOMEM,
+                ):
+                    log.error(
+                        "System resource limit reached while writing proc file for job %s: %s. Aborting.",
+                        data["jid"],
+                        exc,
+                    )
+                    minion_instance._system_resource_limit_hit_timestamp = time.time()
+                    # If we can't write the proc file, we shouldn't run the job because
+                    # we can't track it. This will prevent "ghost" jobs.
+                    # Since we are already in the child process/thread, we just return.
+                    # The parent will see the process die.
+                    # However, for queue processing to work, we need to handle this earlier.
+                    # But here, we just fail gracefully instead of crashing hard.
+                    return
+                raise
+
+            multifunc_ordered = opts.get("multifunc_ordered", False)
+            num_funcs = len(data["fun"])
+            if multifunc_ordered:
+                ret = {
+                    "return": [None] * num_funcs,
+                    "retcode": [None] * num_funcs,
+                    "success": [False] * num_funcs,
+                }
+            else:
+                ret = {"return": {}, "retcode": {}, "success": {}}
+            executors = (
+                data.get("module_executors")
+                or getattr(minion_instance, "module_executors", [])
+                or opts.get("module_executors", ["direct_call"])
+            )
+
+            try:
+                for ind in range(0, num_funcs):
+                    function_name = data["fun"][ind]
+                    function_args = data["arg"][ind]
+                    if not multifunc_ordered:
+                        ret["success"][function_name] = False
+                    try:
+                        return_data = minion_instance._execute_job_function(
+                            function_name, function_args, executors, opts, data
+                        )
+
+                        key = ind if multifunc_ordered else data["fun"][ind]
+                        ret["return"][key] = return_data
+                        retcode = minion_instance.functions.pack["__context__"].get(
+                            "retcode", 0
+                        )
+                        if retcode == 0:
+                            # No nonzero retcode in __context__ dunder. Check if return
+                            # is a dictionary with a "result" or "success" key.
+                            try:
+                                if isinstance(ret["return"][key], dict):
+                                    func_result = all(
+                                        ret["return"][key].get(x, True)
+                                        for x in ("result", "success")
+                                    )
+                                else:
+                                    func_result = True
+                            except Exception:  # pylint: disable=broad-except
+                                # return data is not a dict
+                                func_result = True
+                            if not func_result:
+                                retcode = 1
+
+                        ret["retcode"][key] = retcode
+                        ret["success"][key] = retcode == 0
+                    except Exception as exc:  # pylint: disable=broad-except
+                        trb = traceback.format_exc()
+                        log.warning(
+                            "The minion function caused an exception: %s", exc
+                        )
+                        if multifunc_ordered:
+                            ret["return"][ind] = trb
+                        else:
+                            ret["return"][data["fun"][ind]] = trb
+                    ret["jid"] = data["jid"]
+                    ret["fun"] = data["fun"]
+                    ret["fun_args"] = data["arg"]
+                    if "user" in data:
+                        ret["user"] = data["user"]
+                if "metadata" in data:
+                    ret["metadata"] = data["metadata"]
+                if minion_instance.connected:
+                    log.info("Attempting to return data for job %s", data["jid"])
+                    minion_instance._return_pub(ret)
+                else:
+                    log.warning(
+                        "Minion not connected, cannot return data for job %s",
+                        data["jid"],
+                    )
+            finally:
                 try:
-                    minion_instance.returners[f"{returner}.returner"](ret)
-                except Exception as exc:  # pylint: disable=broad-except
-                    log.error("The return failed for job %s: %s", data["jid"], exc)
+                    os.remove(fn_)
+                except OSError:
+                    pass
+            if data["ret"]:
+                if "ret_config" in data:
+                    ret["ret_config"] = data["ret_config"]
+                if "ret_kwargs" in data:
+                    ret["ret_kwargs"] = data["ret_kwargs"]
+                for returner in set(data["ret"].split(",")):
+                    ret["id"] = opts["id"]
+                    try:
+                        minion_instance.returners[f"{returner}.returner"](ret)
+                    except Exception as exc:  # pylint: disable=broad-except
+                        log.error(
+                            "The return failed for job %s: %s", data["jid"], exc
+                        )
+        finally:
+            # Cancel SIGALRM if still pending
+            if (
+                opts.get("multiprocessing", True)
+                and hard_timeout
+                and hasattr(signal, "SIGALRM")
+            ):
+                try:
+                    signal.alarm(0)
+                except (ValueError, OSError):
+                    pass
+            # ---- Memory leak fix ----
+            # Cancel any pending tasks left on the per-job event loop, shut
+            # down async generators, then close it. Without this, selector
+            # fds and transports allocated by modules that did async work
+            # (e.g. master reauth, fileclient, http calls) accumulate inside
+            # the child and can balloon if a request gets stuck.
+            try:
+                pending = [t for t in asyncio.all_tasks(loop=loop) if not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:  # pylint: disable=broad-except
+                log.debug(
+                    "Failed to drain asyncio loop for jid %s before close",
+                    data.get("jid"),
+                    exc_info=True,
+                )
+            try:
+                loop.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
+            try:
+                asyncio.set_event_loop(None)
+            except Exception:  # pylint: disable=broad-except
+                pass
+            # Drop heavy references so that C-extension allocators can
+            # actually release memory before the child exits. Especially
+            # important under fork() where COW pages keep parent state
+            # alive in every long-lived child.
+            try:
+                if minion_instance is not None:
+                    for _attr in (
+                        "functions",
+                        "returners",
+                        "executors",
+                        "function_errors",
+                        "matchers",
+                    ):
+                        if hasattr(minion_instance, _attr):
+                            try:
+                                setattr(minion_instance, _attr, None)
+                            except Exception:  # pylint: disable=broad-except
+                                pass
+            except Exception:  # pylint: disable=broad-except
+                pass
+            try:
+                gc.collect()
+            except Exception:  # pylint: disable=broad-except
+                pass
 
     def _prepare_return_pub(self, ret, ret_cmd="_return"):
         jid = ret.get("jid", ret.get("__jid__"))
@@ -3717,9 +3934,25 @@ class Minion(MinionBase):
         """
         # Add an extra fallback in case a forked process leaks through
         multiprocessing.active_children()
-        self.subprocess_list.cleanup()
+        # Pass hard_timeout so SubprocessList can evict hung children
+        # (e.g. _thread_multi_return processes stuck on async transports).
+        self.subprocess_list.cleanup(
+            hard_timeout=self.opts.get("minion_job_hard_timeout", 0) or None
+        )
         if self.schedule:
             self.schedule.cleanup_subprocesses()
+        # ---- Memory leak fix ----
+        # Ask glibc to return free arenas to the kernel. Salt-minion runs
+        # for weeks/months and accumulates heap fragmentation from the
+        # constant alloc/free of small objects (jid_queue, event payloads,
+        # grains/pillar refreshes). Without this, RSS grows monotonically
+        # even though Python itself is not leaking.
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:  # pylint: disable=broad-except
+            # Non-glibc platforms (musl, BSD, macOS, Windows) - just skip.
+            pass
 
     def _setup_core(self):
         """

@@ -1177,7 +1177,22 @@ class SubprocessList:
             log.debug("Subprocess %s added", proc.name)
             self.count += 1
 
-    def cleanup(self):
+    def cleanup(self, hard_timeout=None):
+        """
+        Reap finished subprocesses/threads.
+
+        ``hard_timeout`` (seconds): if a subprocess has been alive longer than
+        this value it is considered "hung" (a frequent cause of memory leaks
+        in salt-minion when a multi-return child gets stuck waiting on an
+        async transport that never closes). Such a process is forcefully
+        terminated and removed from the tracked list so the parent's
+        reference count on the Process object - and the heavy ``args``
+        tuple it pins (Minion instance, opts, grains, pillar, ...) - can
+        actually be released.
+        """
+        import os as _os
+        import signal as _signal
+        now = time.time()
         with self.lock:
             for proc in self.processes[:]:
                 proc.join(0.01)
@@ -1185,8 +1200,49 @@ class SubprocessList:
                     # Only processes have exitcode and a close method, threads
                     # do not.
                     if proc.exitcode is None:
+                        # Still running - check whether it has been hung
+                        # for too long and should be force-killed.
+                        if hard_timeout:
+                            started = getattr(proc, "_salt_started_at", None)
+                            if started is None:
+                                # Stamp it now so subsequent passes can age it
+                                try:
+                                    proc._salt_started_at = now
+                                except Exception:  # pylint: disable=broad-except
+                                    pass
+                                continue
+                            if (now - started) > hard_timeout:
+                                log.warning(
+                                    "Subprocess %s (pid=%s) exceeded "
+                                    "hard_timeout=%ss, terminating to "
+                                    "prevent memory leak.",
+                                    proc.name,
+                                    getattr(proc, "pid", None),
+                                    hard_timeout,
+                                )
+                                try:
+                                    proc.terminate()
+                                    proc.join(5)
+                                    if proc.is_alive() and proc.pid:
+                                        _os.kill(proc.pid, _signal.SIGKILL)
+                                        proc.join(2)
+                                except Exception:  # pylint: disable=broad-except
+                                    log.exception(
+                                        "Failed to terminate hung subprocess %s",
+                                        proc.name,
+                                    )
+                                try:
+                                    proc.close()
+                                except Exception:  # pylint: disable=broad-except
+                                    pass
+                                self.processes.remove(proc)
+                                self.count -= 1
+                                continue
                         continue
-                    proc.close()
+                    try:
+                        proc.close()
+                    except Exception:  # pylint: disable=broad-except
+                        pass
                 else:
                     if proc.is_alive():
                         continue
