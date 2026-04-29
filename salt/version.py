@@ -82,7 +82,7 @@ class SaltVersionsInfo(type):
     PHOSPHORUS    = SaltVersion("Phosphorus"   , info=3005,       released=True)
     SULFUR        = SaltVersion("Sulfur"       , info=3006,       released=True)
     CHLORINE      = SaltVersion("Chlorine"     , info=3007,       released=True)
-    ARGON         = SaltVersion("Argon"        , info=3008)
+    ARGON         = SaltVersion("Argon"        , info=3008,  released=True)
     POTASSIUM     = SaltVersion("Potassium"    , info=3009)
     CALCIUM       = SaltVersion("Calcium"      , info=3010)
     SCANDIUM      = SaltVersion("Scandium"     , info=3011)
@@ -635,7 +635,33 @@ def __discover_version(saltstack_version):
             saltstack_version.noc = -1
             return saltstack_version
 
-        return SaltStackVersion.parse(out)
+        parsed = SaltStackVersion.parse(out)
+        # ``git describe`` walks back to the nearest ``v*`` tag.  On a new
+        # release branch (e.g. ``3008.x``) there is often no ``v3008*``
+        # tag yet, so describe still reports ``v3007.13-N-gSHA``.  That is
+        # anchored on the previous Salt calver ``major`` line and breaks
+        # CI ``prepare-release`` and any tooling keyed off ``python3
+        # salt/version.py``.  When both sides use the post-3000 calver
+        # scheme, lift the baseline to this tree's unreleased codename
+        # (``SaltVersionsInfo.current_release()``) while preserving the
+        # offset and SHA from ``git describe``.  Same-major cases (e.g.
+        # prerelease tags) are left to normal ``git describe`` parsing.
+        if (
+            saltstack_version.new_version(saltstack_version.major)
+            and parsed.new_version(parsed.major)
+            and parsed.major < saltstack_version.major
+        ):
+            return SaltStackVersion(
+                saltstack_version.major,
+                saltstack_version.minor,
+                saltstack_version.bugfix,
+                saltstack_version.mbugfix,
+                saltstack_version.pre_type,
+                saltstack_version.pre_num,
+                noc=parsed.noc,
+                sha=parsed.sha,
+            )
+        return parsed
 
     except OSError as os_err:
         if os_err.errno != 2:
